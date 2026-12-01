@@ -1,16 +1,23 @@
 /**
- * naturalLanguage.js — natural-language rule input adapter (browser side)
+ * naturalLanguage.js — natural-language input adapter (browser side)
+ *
+ * One text box, one forced JSON schema, two intents:
+ *   "add_rule"               → a discount rule
+ *   "add_catalogue_entries"  → brands / platforms / products for the catalogue
  *
  * Flow:  text ──► POST /api/parse-rule (LLM, structured output)
- *             ──► interpretRuleParse(): validate with normalizeRule(), add warnings
- *             ──► confirmation card in the UI ──► user confirms ──► rule list
+ *             ──► interpretRuleParse(): validate with the same functions every
+ *                 other input uses (normalizeRule, mergeCatalogue), then check
+ *                 the rule's brand / platform / product against the catalogue
+ *             ──► confirmation card ──► user confirms ──► rules or catalogue
  *
- * The LLM output is treated as untrusted input: it must pass the same
- * validation as a CSV row, and the user sees the result before it is used.
+ * The LLM output is untrusted input, and the LLM does not decide whether a
+ * name exists: the catalogue lookup in engine/catalogue.js does.
  */
 
 import { normalizeRule, nextRuleId } from '../engine/models.js'
 import { describeRule, formatRs } from '../engine/copy.js'
+import { checkRuleReferences, cartMatches, mergeCatalogue } from '../engine/catalogue.js'
 
 export class RuleParseError extends Error {
   constructor(message, code) {
@@ -19,14 +26,17 @@ export class RuleParseError extends Error {
   }
 }
 
-/** Calls the server-side parser. Resolves to the raw LLM result; throws RuleParseError on transport problems. */
-export async function requestRuleParse(text, { brands = [], platforms = [] } = {}, { fetchImpl = fetch, signal } = {}) {
+/**
+ * Calls the server-side parser. Resolves to the raw LLM result; throws RuleParseError on transport problems.
+ * names: { brands: string[], platforms: string[], products: { name, brand }[] } — hints for spelling.
+ */
+export async function requestRuleParse(text, { brands = [], platforms = [], products = [] } = {}, { fetchImpl = fetch, signal } = {}) {
   let response
   try {
     response = await fetchImpl('/api/parse-rule', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, brands, platforms }),
+      body: JSON.stringify({ text, brands, platforms, products }),
       signal,
     })
   } catch (error) {
@@ -65,16 +75,19 @@ export function numbersInText(text) {
 
 /**
  * Turns the raw LLM result into one of:
- *   { kind: 'ready',       rule, readback, assumptions, warnings }
- *   { kind: 'clarify',     message, missing }
- *   { kind: 'unsupported', message }
- *   { kind: 'invalid',     message, errors }
+ *   { kind: 'ready',          rule, readback, assumptions, warnings, notes }
+ *   { kind: 'unknown_entity', rule, entity: { kind, name }, suggestions, assumptions }
+ *   { kind: 'catalogue',      added, existing, errors, assumptions }
+ *   { kind: 'clarify',        message, missing }
+ *   { kind: 'unsupported',    message }
+ *   { kind: 'invalid',        message, errors }
  *
- * @param result      raw object from requestRuleParse()
- * @param context     { text, rules, cartItems } — current state, used for warnings
+ * @param result   raw object from requestRuleParse()
+ * @param context  { text, rules, cartItems, catalogue } — current state
  */
-export function interpretRuleParse(result, { text = '', rules = [], cartItems = [] } = {}) {
+export function interpretRuleParse(result, { text = '', rules = [], cartItems = [], catalogue = [] } = {}) {
   const status = result?.status
+  const assumptions = Array.isArray(result?.assumptions) ? result.assumptions.filter(nonEmpty) : []
 
   if (status === 'needs_clarification') {
     const missing = Array.isArray(result.missing) ? result.missing : []
@@ -83,20 +96,22 @@ export function interpretRuleParse(result, { text = '', rules = [], cartItems = 
       missing,
       message:
         nonEmpty(result.message) ||
-        `That rule is missing ${missing.length ? missing.join(', ').replace(/_/g, ' ') : 'some details'}. Try something like "10% off if the cart total is above Rs.5,000".`,
+        `That is missing ${missing.length ? missing.join(', ').replace(/_/g, ' ') : 'some details'}. Try something like "10% off if the cart total is above Rs.5,000".`,
     }
   }
 
   if (status === 'unsupported') {
     return {
       kind: 'unsupported',
-      message: nonEmpty(result.message) || 'This engine supports brand, platform and cart-total discounts only.',
+      message: nonEmpty(result.message) || 'This engine supports brand, platform, product and cart-total discounts only.',
     }
   }
 
-  if (status !== 'ok' || !result.rule || typeof result.rule !== 'object') {
-    return invalid(['the AI did not return a rule'])
-  }
+  if (status !== 'ok') return invalid(['the AI did not return a usable answer'])
+
+  if (result.intent === 'add_catalogue_entries') return interpretCatalogue(result, catalogue, assumptions)
+
+  if (!result.rule || typeof result.rule !== 'object') return invalid(['the AI did not return a rule'])
 
   const raw = result.rule
   const { rule, errors } = normalizeRule({
@@ -110,17 +125,50 @@ export function interpretRuleParse(result, { text = '', rules = [], cartItems = 
   })
   if (!rule) return invalid(errors)
 
+  return checkRule(rule, { text, rules, cartItems, catalogue, assumptions })
+}
+
+/**
+ * Catalogue check for a validated rule. Exported so the UI can re-run it after
+ * the user picks a suggested spelling or adds the missing entry.
+ */
+export function checkRule(rule, { text = '', rules = [], cartItems = [], catalogue = [], assumptions = [] } = {}) {
+  const ref = checkRuleReferences(rule, catalogue)
+  if (ref.status === 'unknown') {
+    return {
+      kind: 'unknown_entity',
+      rule,
+      entity: { kind: rule.scope, name: rule.appliesTo },
+      suggestions: ref.suggestions,
+      assumptions,
+    }
+  }
+
+  const finalRule = ref.canonical ? { ...rule, appliesTo: ref.canonical } : rule
+  const catalogueLoaded = ref.status !== 'unchecked'
   return {
     kind: 'ready',
-    rule,
-    readback: describeRule(rule),
-    assumptions: Array.isArray(result.assumptions) ? result.assumptions.filter(nonEmpty) : [],
-    warnings: ruleWarnings(rule, { text, rules, cartItems }),
+    rule: finalRule,
+    readback: describeRule(finalRule),
+    assumptions,
+    warnings: ruleWarnings(finalRule, { text, rules, cartItems, catalogueLoaded }),
+    notes: ruleNotes(finalRule, { cartItems, catalogueLoaded }),
   }
 }
 
+function interpretCatalogue(result, catalogue, assumptions) {
+  const entries = Array.isArray(result.catalogue_entries) ? result.catalogue_entries : []
+  if (entries.length === 0) return invalid(['the AI did not return any catalogue entries'], 'Nothing was added to the catalogue. Try rephrasing.')
+
+  const { added, existing, errors } = mergeCatalogue(catalogue, entries)
+  if (added.length === 0 && errors.length > 0) {
+    return invalid(errors, 'These entries could not be added to the catalogue, so nothing changed.')
+  }
+  return { kind: 'catalogue', added, existing, errors, assumptions }
+}
+
 /** Checks that don't make a rule invalid but that the user should see before confirming. */
-export function ruleWarnings(rule, { text = '', rules = [], cartItems = [] }) {
+export function ruleWarnings(rule, { text = '', rules = [], cartItems = [], catalogueLoaded = false }) {
   const warnings = []
   const numbers = numbersInText(text)
 
@@ -135,12 +183,9 @@ export function ruleWarnings(rule, { text = '', rules = [], cartItems = [] }) {
     warnings.push(`The minimum cart value ${formatRs(rule.minCartValue)} is not written in your text. Check it before adding the rule.`)
   }
 
-  if (rule.scope !== 'cart' && cartItems.length > 0) {
-    const field = rule.scope === 'brand' ? 'brand' : 'platform'
-    const target = rule.appliesTo.trim().toLowerCase()
-    if (!cartItems.some((item) => item[field].trim().toLowerCase() === target)) {
-      warnings.push(`No item in the current cart has ${field} "${rule.appliesTo}". The rule will be added but won't change any price until such items are in the cart.`)
-    }
+  // Without a catalogue there is nothing to tell a future product from a typo, so warn.
+  if (!catalogueLoaded && rule.scope !== 'cart' && cartItems.length > 0 && cartMatches(rule, cartItems) === 0) {
+    warnings.push(`No item in the current cart has ${rule.scope} "${rule.appliesTo}". The rule will be added but won't change any price until such items are in the cart.`)
   }
 
   const duplicate = rules.find(
@@ -157,12 +202,20 @@ export function ruleWarnings(rule, { text = '', rules = [], cartItems = [] }) {
   return warnings
 }
 
+/** Neutral information: a valid catalogue rule that nothing in today's cart matches yet. */
+export function ruleNotes(rule, { cartItems = [], catalogueLoaded = false }) {
+  if (!catalogueLoaded || rule.scope === 'cart' || cartMatches(rule, cartItems) > 0) return []
+  const what =
+    rule.scope === 'brand'
+      ? `No ${rule.appliesTo} items are`
+      : rule.scope === 'platform'
+        ? `No items from ${rule.appliesTo} are`
+        : `No ${rule.appliesTo} is`
+  return [`${what} in the cart yet. ${rule.appliesTo} is in the catalogue, so the rule is saved and applies automatically once a matching item is added.`]
+}
+
 const nonEmpty = (s) => (typeof s === 'string' && s.trim() ? s.trim() : '')
 
-function invalid(errors) {
-  return {
-    kind: 'invalid',
-    errors,
-    message: 'The AI returned a rule that the engine cannot use, so nothing was added. Try rephrasing.',
-  }
+function invalid(errors, message = 'The AI returned a rule that the engine cannot use, so nothing was added. Try rephrasing.') {
+  return { kind: 'invalid', errors, message }
 }

@@ -77,7 +77,7 @@ describe('CSV adapter', () => {
     const { data, errors } = parseRulesCSV(csv)
     expect(data.map((r) => r.ruleId)).toEqual(['R1'])
     expect(errors).toEqual([
-      'Row 3: scope must be one of brand, platform, cart (got "category")',
+      'Row 3: scope must be one of brand, platform, product, cart (got "category")',
       'Row 4: duplicate rule id R1 — row skipped',
     ])
   })

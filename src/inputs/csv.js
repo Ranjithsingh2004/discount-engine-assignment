@@ -11,11 +11,15 @@
  *
  * cart.csv columns: item_id, product, brand, platform, base_price
  *
- * Both parsers return { data, errors }: valid rows in data, one message per skipped row in errors.
+ * catalogue.csv columns: kind, name, brand
+ *   (kind is brand | platform | product; brand is filled in for products only)
+ *
+ * Every parser returns { data, errors }: valid rows in data, one message per skipped row in errors.
  */
 
 import Papa from 'papaparse'
-import { normalizeRule, normalizeCartItem } from '../engine/models.js'
+import { normalizeRule, normalizeCartItem, normalizeCatalogueEntry } from '../engine/models.js'
+import { mergeCatalogue } from '../engine/catalogue.js'
 
 function readCsv(csvText, requiredColumns) {
   const { data: rows, errors: parseErrors, meta } = Papa.parse(csvText.trim(), {
@@ -96,4 +100,25 @@ export function parseCartCSV(csvText) {
   })
 
   return { data, errors }
+}
+
+/**
+ * Parses the raw text of catalogue.csv into an array of CatalogueEntry objects.
+ * Duplicates are reported and skipped; a product's brand must be listed as a brand.
+ */
+export function parseCatalogueCSV(csvText) {
+  const { rows, errors } = readCsv(csvText, ['kind', 'name'])
+  const valid = []
+
+  rows.forEach((row, i) => {
+    const raw = { kind: row.kind, name: row.name, brand: row.brand }
+    const { entry, errors: rowErrors } = normalizeCatalogueEntry(raw)
+    if (!entry) errors.push(`Row ${i + 2}: ${rowErrors.join('; ')}`)
+    else valid.push(entry)
+  })
+
+  const { added, existing, errors: mergeErrors } = mergeCatalogue([], valid)
+  for (const name of existing) errors.push(`${name}: listed more than once — duplicate skipped`)
+  errors.push(...mergeErrors)
+  return { data: added, errors }
 }

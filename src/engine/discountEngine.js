@@ -41,6 +41,7 @@ const normalise = (s) => String(s ?? '').trim().toLowerCase()
 export function ruleMatchesItem(item, rule) {
   if (rule.scope === 'brand') return normalise(item.brand) === normalise(rule.appliesTo)
   if (rule.scope === 'platform') return normalise(item.platform) === normalise(rule.appliesTo)
+  if (rule.scope === 'product') return normalise(item.product) === normalise(rule.appliesTo)
   return false
 }
 

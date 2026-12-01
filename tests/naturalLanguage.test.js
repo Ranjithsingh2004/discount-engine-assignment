@@ -15,7 +15,7 @@ const rules = [
   { ruleId: 'RULE-04', scope: 'cart', appliesTo: null, type: 'percentage', value: 10, stackable: false, minCartValue: 4000 },
 ]
 
-const ok = (rule, assumptions = []) => ({ status: 'ok', rule, missing: [], assumptions, message: '' })
+const ok = (rule, assumptions = []) => ({ intent: 'add_rule', status: 'ok', rule, catalogue_entries: [], missing: [], assumptions, message: '' })
 
 // The four examples from the brief, as a well-behaved model would return them.
 describe('interpretRuleParse — brief examples', () => {
@@ -135,7 +135,7 @@ describe('requestRuleParse', () => {
   it('returns the result on success', async () => {
     const fetchImpl = respond(200, { result: { status: 'ok' } })
     await expect(requestRuleParse('x', {}, { fetchImpl })).resolves.toEqual({ status: 'ok' })
-    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ text: 'x', brands: [], platforms: [] })
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ text: 'x', brands: [], platforms: [], products: [] })
   })
 
   it('surfaces the server message on an error status', async () => {
@@ -181,7 +181,7 @@ describe('handleParseRule (server)', () => {
     const request = JSON.parse(init.body)
     expect(request.model).toBe('gemini-3.5-flash-lite')
     expect(request.response_format.type).toBe('json_schema')
-    expect(request.response_format.json_schema.schema.required).toEqual(['status', 'rule', 'missing', 'assumptions', 'message'])
+    expect(request.response_format.json_schema.schema.required).toEqual(['intent', 'status', 'rule', 'catalogue_entries', 'missing', 'assumptions', 'message'])
     expect(request.messages[1].content).toBe(buildUserMessage('10% off flipkart', ['Natura Casa'], ['Flipkart']))
   })
 

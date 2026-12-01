@@ -4,8 +4,9 @@
  * Top-level component. Holds the session state (rules, cart, import reports)
  * and wires input adapters → engine → display:
  *
- *   rules:  rules.csv (inputs/csv.js)  |  plain English (inputs/naturalLanguage.js)
- *   cart:   cart.csv or cart.pdf (inputs/cartSources.js)
+ *   rules:      rules.csv (inputs/csv.js)  |  plain English (inputs/naturalLanguage.js)
+ *   catalogue:  catalogue.csv              |  plain English (same box, same schema)
+ *   cart:       cart.csv or cart.pdf (inputs/cartSources.js)
  *   engine: calculateCart() — results are derived from state, never stored,
  *           so they can't go stale when a rule is added or the cart replaced.
  */
@@ -16,15 +17,18 @@ import DataTable from './components/DataTable.jsx'
 import ErrorBanner from './components/ErrorBanner.jsx'
 import NaturalLanguageRule from './components/NaturalLanguageRule.jsx'
 import CheckoutSummary from './components/CheckoutSummary.jsx'
+import CataloguePanel from './components/CataloguePanel.jsx'
 import { C, S } from './components/theme.js'
-import { parseRulesCSV, parseCartCSV } from './inputs/csv.js'
+import { parseRulesCSV, parseCartCSV, parseCatalogueCSV } from './inputs/csv.js'
 import { importCartFile, CART_ACCEPT } from './inputs/cartSources.js'
 import { calculateCart } from './engine/discountEngine.js'
 import { nextRuleId } from './engine/models.js'
+import { checkRuleReferences, cartMatches } from './engine/catalogue.js'
 import { formatRs, offerText } from './engine/copy.js'
 
 import sampleRulesCsv from '../sample-data/rules.csv?raw'
 import sampleCartCsv from '../sample-data/cart.csv?raw'
+import sampleCatalogueCsv from '../sample-data/catalogue.csv?raw'
 import cartPdfUrl from '../sample-data/cart.pdf?url'
 import belowThresholdPdfUrl from '../sample-data/cart-below-threshold.pdf?url'
 import badRowsPdfUrl from '../sample-data/cart-with-bad-rows.pdf?url'
@@ -55,6 +59,9 @@ export default function App() {
   const [cartReport, setCartReport] = useState(null) // { fileName, sourceLabel, title, errors, notes, replaced }
   const [cartBusy, setCartBusy] = useState(false)
 
+  const [catalogue, setCatalogue] = useState([])
+  const [catalogueReport, setCatalogueReport] = useState(null) // { fileName, errors, replaced }
+
   const [calculated, setCalculated] = useState(false)
 
   const result = useMemo(
@@ -78,6 +85,33 @@ export default function App() {
 
   function removeRule(ruleId) {
     setRules((current) => current.filter((r) => r.ruleId !== ruleId))
+  }
+
+  // ── Catalogue ──
+
+  function loadCatalogue(csvText, fileName) {
+    const { data, errors } = parseCatalogueCSV(csvText)
+    if (data.length > 0) setCatalogue(data.map((e) => ({ ...e, origin: 'csv' })))
+    setCatalogueReport({ fileName, errors, replaced: data.length > 0 })
+  }
+
+  /** Entries arrive already validated by mergeCatalogue (same validator as catalogue.csv). */
+  function addCatalogueEntries(entries, sourceText) {
+    setCatalogue((current) => [...current, ...entries.map((e) => ({ ...e, origin: 'ai', sourceText }))])
+  }
+
+  /** One line under each rule: does it apply to today's cart, wait for an item, or point at nothing? */
+  function ruleStatus(rule) {
+    if (rule.scope === 'cart') {
+      if (!result) return null
+      if (!(rule.minCartValue > 0)) return { tone: 'ok', text: 'Applies to every cart' }
+      const short = rule.minCartValue - result.subtotal
+      return short <= 0 ? { tone: 'ok', text: 'Cart condition met' } : { tone: 'idle', text: `${formatRs(short)} short of the condition` }
+    }
+    if (checkRuleReferences(rule, catalogue).status === 'unknown') return { tone: 'warn', text: 'Not in catalogue' }
+    const n = cartMatches(rule, cartItems)
+    if (n > 0) return { tone: 'ok', text: `Matches ${n} item${n > 1 ? 's' : ''} in the cart` }
+    return { tone: 'idle', text: catalogue.length > 0 ? `Waiting: no ${rule.appliesTo} items in the cart` : 'No matching items in the cart' }
   }
 
   // ── Cart ──
@@ -111,6 +145,7 @@ export default function App() {
 
   function loadSampleData() {
     loadRules(sampleRulesCsv, 'rules.csv (sample)')
+    loadCatalogue(sampleCatalogueCsv, 'catalogue.csv (sample)')
     applyCartImport({ ...parseCartCSV(sampleCartCsv), source: { id: 'csv', label: 'CSV' } }, 'cart.csv (sample)')
     setCalculated(true)
   }
@@ -122,12 +157,22 @@ export default function App() {
     {
       key: 'appliesTo',
       label: 'Applies To',
-      render: (v, row) => (
-        <>
-          <div>{v ?? 'Entire cart'}</div>
-          <div style={{ fontSize: 10, color: C.muted }}>{capitalise(row.scope)}</div>
-        </>
-      ),
+      render: (v, row) => {
+        const status = ruleStatus(row)
+        const tone = { ok: C.green, warn: C.amber, idle: C.muted }
+        return (
+          <>
+            <div>{v ?? 'Entire cart'}</div>
+            <div style={{ fontSize: 10, color: C.muted }}>{capitalise(row.scope)}</div>
+            {status && (
+              <div style={{ fontSize: 10, fontWeight: 600, color: tone[status.tone] }} data-testid={`rule-status-${row.ruleId}`}>
+                {status.tone === 'warn' ? '⚠ ' : status.tone === 'ok' ? '● ' : '○ '}
+                {status.text}
+              </div>
+            )}
+          </>
+        )
+      },
     },
     {
       key: 'value',
@@ -212,7 +257,13 @@ export default function App() {
               />
             )}
 
-            <NaturalLanguageRule rules={rules} cartItems={cartItems} onConfirm={addParsedRule} />
+            <NaturalLanguageRule
+              rules={rules}
+              cartItems={cartItems}
+              catalogue={catalogue}
+              onConfirm={addParsedRule}
+              onAddCatalogue={addCatalogueEntries}
+            />
 
             {rules.length > 0 && (
               <div style={{ marginTop: '1rem' }}>
@@ -281,6 +332,13 @@ export default function App() {
             )}
           </section>
         </div>
+
+        <CataloguePanel
+          catalogue={catalogue}
+          cartItems={cartItems}
+          report={catalogueReport}
+          onFile={async (file) => loadCatalogue(await file.text(), file.name)}
+        />
 
         {!calculated && (
           <div style={{ textAlign: 'center', marginBottom: '1.2rem' }}>

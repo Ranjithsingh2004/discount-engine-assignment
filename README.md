@@ -18,8 +18,8 @@ npm run dev               # http://localhost:5173
 
 | Command | What it does |
 |---|---|
-| `npm test` | 78 unit tests: engine, validation, CSV, PDF parsing, LLM output handling |
-| `npm run eval:rules` | Live check of the rule parser against Gemini: 11 phrasings, currently 11/11 (uses 11 free-tier requests) |
+| `npm test` | 104 unit tests: engine, validation, CSV, PDF parsing, LLM output handling |
+| `npm run eval:rules` | Live check of the parser against Gemini: 19 phrasings incl. catalogue cases, all passing (uses about 20 free-tier requests) |
 | `npm run samples` | Regenerates the sample PDFs in `sample-data/` |
 | `npm run build` | Production build to `dist/` |
 
@@ -53,6 +53,17 @@ Every item gets one offer label and the arithmetic behind it:
 
 The reasoning is generated from what the engine actually applied, so it stays accurate when a rule is added or removed or the cart is replaced. Results are derived state (`useMemo` over rules and cart), never stored, so they cannot go stale.
 
+### Extension: the catalogue (rules for products that aren't in the cart yet)
+
+An admin may write a rule before the product is in any cart, for example "Add 20% discount on apple products" ahead of a launch. Without master data there is no way to tell a future brand from a typo. So the app has a **catalogue**: the list of brands, platforms and products that can be sold (`sample-data/catalogue.csv`, or plain-English additions).
+
+- **A rule for something in the catalogue is valid even if nothing in the cart matches.** It shows as *Waiting: no Apple items in the cart*, and applies automatically once an Apple item is added. This is how commerce platforms work: Adobe Commerce's catalog price rules and commercetools' discount predicates are defined against catalogue attributes, independently of any cart.
+- **A rule for something not in the catalogue is held back**, never silently added. The card offers close spellings ("Did you mean Flipkart?") or a one-click "Add Samsung as a brand and continue".
+- **Name matching is done in code, not by the LLM** (entity resolution against the master list: exact match ignoring case and punctuation, then edit-distance suggestions). The model only extracts the name the user wrote. See `src/engine/catalogue.js`.
+- **One box, one forced schema, one validator.** The same plain-English input also adds catalogue entries ("We now sell the Galaxy S25 by Samsung"). The schema has an `intent` field (`add_rule` | `add_catalogue_entries`). Additions go through the same `mergeCatalogue` as `catalogue.csv`, so duplicates and products with unknown brands are rejected the same way.
+- **New rule scope `product`** ("10% off the iPhone 16"), since the catalogue knows products.
+- **Without a catalogue loaded, behaviour is unchanged** (a rule for an unmatched brand is added with a warning).
+
 ---
 
 ## Architecture
@@ -79,8 +90,9 @@ src/
     discountEngine.js   pure calculator: item offers, stacking, cart offers
     models.js           DiscountRule / CartItem contract + validators (the input gate)
     copy.js             customer-facing wording (offer labels, readback)
+    catalogue.js        catalogue lookups: resolve names, suggestions, merge entries, rule references
   inputs/
-    csv.js              CSV adapter (rules + cart)
+    csv.js              CSV adapter (rules, cart, catalogue)
     cartSources.js      registry of cart sources, picked by file extension
     pdf/index.js        PDF adapter: pdf.js text extraction → rows → validation
     pdf/cartTable.js    pure table reconstruction from positioned text
@@ -174,12 +186,14 @@ The brief allows everything client-side. But an API key in a static bundle is re
 
 ## File formats
 
+**catalogue.csv**: `kind, name, brand` with kind `brand` | `platform` | `product` (brand filled in for products only).
+
 **rules.csv**: `rule_id, scope, applies_to, type, value, stackable, min_cart_value`
 
 | Column | Values |
 |---|---|
-| scope | `brand` \| `platform` \| `cart` |
-| applies_to | brand or platform name; empty for `cart` |
+| scope | `brand` \| `platform` \| `product` \| `cart` |
+| applies_to | brand, platform or product name; empty for `cart` |
 | type | `percentage` \| `flat` |
 | value | percentage (0–100) or rupees |
 | stackable | `true` / `false` (also `yes` / `no`) |

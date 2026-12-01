@@ -11,8 +11,8 @@
  *
  * DiscountRule {
  *   ruleId:       string                       e.g. "RULE-01"
- *   scope:        "brand" | "platform" | "cart"
- *   appliesTo:    string | null                brand / platform name; null for cart rules
+ *   scope:        "brand" | "platform" | "product" | "cart"
+ *   appliesTo:    string | null                brand / platform / product name; null for cart rules
  *   type:         "percentage" | "flat"
  *   value:        number                       15 = 15%; flat values are rupees
  *   stackable:    boolean
@@ -26,9 +26,16 @@
  *   platform:  string
  *   basePrice: number                          whole rupees
  * }
+ *
+ * CatalogueEntry {                             the master list of what can be sold
+ *   kind:  "brand" | "platform" | "product"
+ *   name:  string
+ *   brand: string | null                       products only: the brand it belongs to
+ * }
  */
 
-export const SCOPES = ['brand', 'platform', 'cart']
+export const SCOPES = ['brand', 'platform', 'product', 'cart']
+export const CATALOGUE_KINDS = ['brand', 'platform', 'product']
 export const RULE_TYPES = ['percentage', 'flat']
 
 const isBlank = (v) => v === undefined || v === null || String(v).trim() === ''
@@ -98,7 +105,7 @@ export function normalizeRule(raw) {
   let appliesTo = null
   let minCartValue = null
 
-  if (scope === 'brand' || scope === 'platform') {
+  if (scope === 'brand' || scope === 'platform' || scope === 'product') {
     if (isBlank(raw.appliesTo)) {
       errors.push(`a ${scope} rule needs the ${scope} name it applies to`)
     } else {
@@ -164,6 +171,36 @@ export function normalizeCartItem(raw) {
     },
     errors: [],
   }
+}
+
+/**
+ * Validates and normalises one catalogue entry (brand, platform or product).
+ * Returns { entry, errors }. Whether the entry is new, or whether a product's
+ * brand exists, depends on the rest of the catalogue: see engine/catalogue.js.
+ */
+export function normalizeCatalogueEntry(raw) {
+  const errors = []
+  if (!raw || typeof raw !== 'object') {
+    return { entry: null, errors: ['catalogue entry is empty'] }
+  }
+
+  const kind = isBlank(raw.kind) ? '' : String(raw.kind).trim().toLowerCase()
+  if (!CATALOGUE_KINDS.includes(kind)) {
+    errors.push(`kind must be one of ${CATALOGUE_KINDS.join(', ')} (got "${raw.kind ?? ''}")`)
+  }
+
+  const name = isBlank(raw.name) ? '' : String(raw.name).trim().replace(/\s+/g, ' ')
+  if (!name) errors.push('missing name')
+  else if (name.length > 80) errors.push('name is longer than 80 characters')
+
+  let brand = null
+  if (kind === 'product') {
+    if (isBlank(raw.brand)) errors.push('a product needs the brand it belongs to')
+    else brand = String(raw.brand).trim().replace(/\s+/g, ' ')
+  }
+
+  if (errors.length > 0) return { entry: null, errors }
+  return { entry: { kind, name, brand }, errors: [] }
 }
 
 /** Next free id in the RULE-NN sequence, e.g. RULE-05 after RULE-01..RULE-04. */

@@ -32,6 +32,7 @@ export function describeRule(rule) {
   let what
   if (rule.scope === 'brand') what = `${amount} every ${rule.appliesTo} item`
   else if (rule.scope === 'platform') what = `${amount} every item bought on ${rule.appliesTo}`
+  else if (rule.scope === 'product') what = `${amount} every ${rule.appliesTo}`
   else if (rule.minCartValue > 0) {
     what = `${amount} the whole cart once the cart total (after item offers) is at least ${formatRs(rule.minCartValue)}`
   } else what = `${amount} the whole cart, with no minimum`
